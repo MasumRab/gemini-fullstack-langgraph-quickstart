@@ -43,8 +43,12 @@ if command -v uv &> /dev/null; then
     # If Render Free Tier, we skip dev dependencies to save space and time
     if [ "$RENDER" = "true" ]; then
         echo "Render environment detected. Installing production dependencies..."
-        uv pip install -e .
-        uv pip install uvicorn google-genai
+        # No `uv sync` on this branch, so there is no .venv for `uv pip` to use:
+        # a bare `uv pip install` exits with "No virtual environment found".
+        # Render's start command is a plain `python -m uvicorn`, so install into
+        # the interpreter that command resolves to.
+        uv pip install --system -e .
+        uv pip install --system uvicorn google-genai
     else
         uv sync --dev || uv pip install -e ".[dev]"
         uv pip install -e .
