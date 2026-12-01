@@ -1,3 +1,4 @@
+import asyncio
 import ipaddress
 import logging
 import os
@@ -6,6 +7,10 @@ from typing import Any, Dict, List, Tuple
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
+
+# The event loop that opened an MCP session. Tools carry it so a call made from a
+# worker thread can hop back to the loop the SSE transport is bound to.
+MCP_TOOL_OWNER_LOOP_ATTR = "_mcp_owner_loop"
 
 
 @dataclass(frozen=True)
@@ -160,8 +165,31 @@ class McpConnectionManager:
             raise
 
         tools = self._filter_by_whitelist(tools, config.tool_whitelist)
+        self._attach_owner_loop(tools)
         self._pool[key] = {"conn": conn, "session": session, "tools": tools}
         return tools
+
+    @staticmethod
+    def _attach_owner_loop(tools: List[Any]) -> None:
+        """Record the loop that owns these tools' sessions on each tool.
+
+        Tool calls run on a ``ThreadPoolExecutor`` worker. ``load_mcp_tools()``
+        builds ``StructuredTool(coroutine=...)`` objects with no ``func``, and
+        their sync ``invoke()`` raises instead of returning the coroutine, so the
+        worker must submit the coroutine to this loop: the SSE session's httpx
+        transport is bound to it and a fresh ``asyncio.run()`` cannot drive it.
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # pragma: no cover - get_tools() is always awaited
+            return
+        for tool in tools:
+            try:
+                setattr(tool, MCP_TOOL_OWNER_LOOP_ATTR, loop)
+            except (AttributeError, TypeError):
+                # Exotic tool objects may not accept attributes; the caller then
+                # falls back to a fresh loop rather than failing discovery.
+                logger.debug("Could not record the owning loop on MCP tool %r", tool)
 
     @staticmethod
     def _filter_by_whitelist(tools: List[Any], whitelist: Tuple[str, ...]) -> List[Any]:

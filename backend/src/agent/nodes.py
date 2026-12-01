@@ -30,6 +30,7 @@ from langgraph.types import Send
 from pydantic import BaseModel, Field
 
 from agent.configuration import Configuration
+from agent.mcp_config import MCP_TOOL_OWNER_LOOP_ATTR
 from agent.models import is_gemini_model, is_gemma_model
 from agent.persistence import load_plan, save_plan
 from agent.prompts import (
@@ -453,16 +454,18 @@ def continue_to_web_research(state: QueryGenerationState):
 
 # ⚡ Bolt Optimization: Helper to execute a single tool call
 # Moved to module level to avoid re-definition overhead in web_research node loop.
+MCP_TOOL_TIMEOUT_SECONDS = 60
+
+
 def _resolve_tool_result(result: Any) -> Any:
     """Await a tool result that came back as an awaitable.
 
-    MCP tools discovered by ``load_mcp_tools()`` wrap a coroutine, and
-    ``StructuredTool.invoke()`` hands that coroutine back un-awaited rather than
-    raising: rendering it would put ``<coroutine object ...>`` in the model's
-    context and the tool call would never actually run.
+    A tool built with an async ``func`` returns a coroutine from ``invoke()``
+    rather than raising, and rendering it would put ``<coroutine object ...>`` in
+    the model's context while the call never runs.
 
     These calls run on ``ThreadPoolExecutor`` workers, which have no running
-    event loop, so ``asyncio.run()`` can drive the async path.
+    event loop, so ``asyncio.run()`` can drive that coroutine.
     """
     if not inspect.isawaitable(result):
         return result
@@ -473,6 +476,26 @@ def _resolve_tool_result(result: Any) -> Any:
     return asyncio.run(_await(result))
 
 
+def _run_on_tool_loop(tool: Any, awaitable: Any) -> Any:
+    """Drive ``awaitable`` on the loop that owns ``tool``'s MCP session.
+
+    ``load_mcp_tools()`` builds ``StructuredTool(coroutine=..., )`` with no
+    ``func``. Its sync ``invoke()`` raises ``NotImplementedError`` instead of
+    returning the coroutine, so there is nothing for ``_resolve_tool_result`` to
+    await. The session's httpx transport is bound to the loop that opened it
+    during ``lifespan``, so a fresh ``asyncio.run()`` in the worker cannot drive
+    it either — the coroutine has to be submitted to that loop.
+    """
+    loop = getattr(tool, MCP_TOOL_OWNER_LOOP_ATTR, None)
+    if loop is not None and not loop.is_closed():
+        return asyncio.run_coroutine_threadsafe(awaitable, loop).result(
+            timeout=MCP_TOOL_TIMEOUT_SECONDS
+        )
+    # No loop recorded (a tool built outside the pool): fall back to the
+    # standalone path so the call still resolves instead of hanging.
+    return _resolve_tool_result(awaitable)
+
+
 def _exec_single_tool(tool_call: Dict[str, Any], tools_map: Dict[str, Any]) -> str:
     t_name = tool_call.get("name")
     t_args = tool_call.get("args") or tool_call.get("arguments") or {}
@@ -480,7 +503,11 @@ def _exec_single_tool(tool_call: Dict[str, Any], tools_map: Dict[str, Any]) -> s
     selected = tools_map.get(t_name)
     if selected:
         try:
-            res = _resolve_tool_result(selected.invoke(t_args))
+            try:
+                res = _resolve_tool_result(selected.invoke(t_args))
+            except NotImplementedError:
+                # Coroutine-only StructuredTool: submit to the owning loop.
+                res = _run_on_tool_loop(selected, selected.ainvoke(t_args))
             return f"\nResult from {t_name}:\n{res}\n"
         except Exception as e:
             return f"\nError executing {t_name}: {e}\n"

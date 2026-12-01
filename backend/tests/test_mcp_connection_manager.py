@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -289,3 +290,39 @@ async def test_delegation():
         res = await get_tools_from_mcp(settings)
         assert res == ["tools"]
         mock_manager.get_tools.assert_called_once_with(settings)
+
+
+@pytest.mark.asyncio
+async def test_get_tools_records_the_owning_loop_on_each_tool():
+    """Discovered tools carry the loop that opened their session.
+
+    The worker thread that executes a tool call cannot start a second loop for
+    the SSE transport, so ``get_tools()`` has to hand the owning loop over.
+    Tools that refuse attributes (the string stand-ins above) must not break
+    discovery.
+    """
+    from langchain_core.tools import StructuredTool
+
+    async def _echo(**kwargs):
+        return "ok"
+
+    tool = StructuredTool(
+        name="mcp_echo",
+        description="Echo.",
+        args_schema={"type": "object", "properties": {}},
+        coroutine=_echo,
+    )
+    settings = MCPSettings(enabled=True, endpoint="http://local")
+    manager = McpConnectionManager(settings)
+
+    with patch.dict(
+        "sys.modules",
+        _adapters(
+            tools=[tool, "no-attributes"],
+            conn_cls=MagicMock(return_value=_fake_connection()),
+        ),
+    ):
+        tools = await manager.get_tools()
+
+    assert tools[0] is tool
+    assert getattr(tool, "_mcp_owner_loop", None) is asyncio.get_running_loop()
