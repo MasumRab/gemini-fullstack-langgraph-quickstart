@@ -326,3 +326,69 @@ async def test_get_tools_records_the_owning_loop_on_each_tool():
 
     assert tools[0] is tool
     assert getattr(tool, "_mcp_owner_loop", None) is asyncio.get_running_loop()
+
+
+@pytest.mark.asyncio
+async def test_dead_session_is_rediscovered():
+    """A pooled session that stops answering is replaced, not handed out.
+
+    The cached tool list cannot reveal that the SSE stream dropped, so the entry
+    is pinged before reuse; a failing ping must reopen the connection and return
+    the newly discovered tools.
+    """
+    settings = MCPSettings(enabled=True, endpoint="https://mcp.example.com/sse")
+    manager = McpConnectionManager(settings)
+    conn_cls = MagicMock(side_effect=lambda **kw: _fake_connection())
+    calls = {"n": 0}
+
+    async def load(session):
+        calls["n"] += 1
+        return ["old"] if calls["n"] == 1 else ["new"]
+
+    with patch.dict("sys.modules", _adapters(load=load, conn_cls=conn_cls)):
+        first = await manager.get_tools()
+        assert first == ["old"]
+
+        session = manager._pool[("https://mcp.example.com/sse", None, ())]["session"]
+        session.send_ping = AsyncMock(side_effect=RuntimeError("stream closed"))
+
+        second = await manager.get_tools()
+
+    assert second == ["new"]
+    assert conn_cls.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_aged_tool_list_is_rediscovered():
+    """A list older than the refresh window is re-discovered even if the session lives."""
+    settings = MCPSettings(enabled=True, endpoint="http://local")
+    manager = McpConnectionManager(settings, refresh_seconds=30)
+    conn_cls = MagicMock(side_effect=lambda **kw: _fake_connection())
+    calls = {"n": 0}
+
+    async def load(session):
+        calls["n"] += 1
+        return ["old"] if calls["n"] == 1 else ["new"]
+
+    with patch.dict("sys.modules", _adapters(load=load, conn_cls=conn_cls)):
+        assert await manager.get_tools() == ["old"]
+        entry = manager._pool[("http://local", None, ())]
+        entry["opened_at"] -= 31
+        assert await manager.get_tools() == ["new"]
+
+    assert conn_cls.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_live_session_is_reused_within_the_window():
+    """A young entry whose session answers is returned as is (no extra connection)."""
+    settings = MCPSettings(enabled=True, endpoint="http://local")
+    manager = McpConnectionManager(settings, refresh_seconds=300)
+    conn_cls = MagicMock(side_effect=lambda **kw: _fake_connection())
+
+    with patch.dict("sys.modules", _adapters(tools=["t"], conn_cls=conn_cls)):
+        first = await manager.get_tools()
+        second = await manager.get_tools()
+
+    assert first is second
+    assert conn_cls.call_count == 1

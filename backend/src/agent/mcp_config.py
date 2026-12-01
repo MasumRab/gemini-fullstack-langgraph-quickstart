@@ -2,6 +2,7 @@ import asyncio
 import ipaddress
 import logging
 import os
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Tuple
 from urllib.parse import urlparse
@@ -11,6 +12,12 @@ logger = logging.getLogger(__name__)
 # The event loop that opened an MCP session. Tools carry it so a call made from a
 # worker thread can hop back to the loop the SSE transport is bound to.
 MCP_TOOL_OWNER_LOOP_ATTR = "_mcp_owner_loop"
+
+# A pooled tool list is reused until it ages out or its session stops answering.
+# Discovery is cheap compared with a call against a dead session, so the entry is
+# re-checked before it is handed out.
+POOL_REFRESH_SECONDS = 300.0
+POOL_PING_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -22,6 +29,18 @@ class MCPSettings:
     api_key: str | None = None
     timeout_seconds: int = 30
     tool_whitelist: Tuple[str, ...] = field(default_factory=tuple)
+
+
+def _env_float(name: str, default: float) -> float:
+    """Read a float from the environment, falling back on a malformed value."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning(f"Ignoring non-numeric {name}={raw!r}; using {default}")
+        return default
 
 
 def load_mcp_settings() -> MCPSettings:
@@ -97,9 +116,24 @@ def validate(settings: MCPSettings) -> None:
 # - Track connection latency, success/failure rates
 # - Integrate with Langfuse spans
 class McpConnectionManager:
-    def __init__(self, settings: MCPSettings | None = None):
+    def __init__(
+        self,
+        settings: MCPSettings | None = None,
+        refresh_seconds: float | None = None,
+        ping_timeout: float | None = None,
+    ):
         self.settings = settings or load_mcp_settings()
         self._pool: Dict[Tuple[str, str | None, Tuple[str, ...]], Dict[str, Any]] = {}
+        self.refresh_seconds = (
+            refresh_seconds
+            if refresh_seconds is not None
+            else _env_float("MCP_POOL_REFRESH_SECONDS", POOL_REFRESH_SECONDS)
+        )
+        self.ping_timeout = (
+            ping_timeout
+            if ping_timeout is not None
+            else _env_float("MCP_POOL_PING_TIMEOUT_SECONDS", POOL_PING_TIMEOUT_SECONDS)
+        )
 
     def get_persistence_tools(self) -> List:
         """Returns persistence tools wrapped for LangChain."""
@@ -138,7 +172,12 @@ class McpConnectionManager:
         # and key but with different allowlists must not share one tool list.
         key = (config.endpoint, config.api_key, config.tool_whitelist)
         if key in self._pool:
-            return self._pool[key]["tools"]
+            entry = self._pool[key]
+            if await self._entry_is_fresh(entry):
+                return entry["tools"]
+            # Stale: drop it first so a concurrent get_tools() opens its own
+            # connection instead of joining one that is being torn down.
+            await self._drop_entry(key, entry)
 
         from langchain_mcp_adapters.sessions import SSEConnection
         from langchain_mcp_adapters.tools import load_mcp_tools
@@ -166,8 +205,65 @@ class McpConnectionManager:
 
         tools = self._filter_by_whitelist(tools, config.tool_whitelist)
         self._attach_owner_loop(tools)
-        self._pool[key] = {"conn": conn, "session": session, "tools": tools}
+        self._pool[key] = {
+            "conn": conn,
+            "session": session,
+            "tools": tools,
+            "opened_at": time.monotonic(),
+        }
         return tools
+
+    async def _entry_is_fresh(self, entry: Dict[str, Any]) -> bool:
+        """Is this pooled connection still worth handing out?
+
+        The session can die while the app is running (the SSE stream drops), and
+        the server can change its advertised tools. Neither is visible from the
+        cached list, so the entry is dropped when it is older than
+        ``refresh_seconds`` or when the session no longer answers a ping.
+        """
+        opened_at = entry.get("opened_at", 0.0)
+        if (
+            self.refresh_seconds
+            and (time.monotonic() - opened_at) > self.refresh_seconds
+        ):
+            logger.info(
+                "MCP tool list is older than %ss; rediscovering", self.refresh_seconds
+            )
+            return False
+
+        session = entry.get("session")
+        ping = getattr(session, "send_ping", None)
+        if ping is None:
+            # A session that cannot be probed is assumed alive rather than
+            # reconnected on every call.
+            return True
+        try:
+            await asyncio.wait_for(ping(), timeout=self.ping_timeout)
+        except TimeoutError:
+            logger.warning(
+                "MCP session ping timed out after %ss; reconnecting", self.ping_timeout
+            )
+            return False
+        except Exception as e:
+            logger.warning(f"MCP session ping failed ({e}); reconnecting")
+            return False
+        return True
+
+    async def _drop_entry(
+        self,
+        key: Tuple[str, str | None, Tuple[str, ...]],
+        entry: Dict[str, Any],
+    ) -> None:
+        """Remove a stale entry and close its connection."""
+        if self._pool.get(key) is entry:
+            self._pool.pop(key, None)
+        conn = entry.get("conn")
+        if not conn:
+            return
+        try:
+            await conn.__aexit__(None, None, None)
+        except Exception as e:
+            logger.warning(f"Error closing stale MCP connection for {key[0]}: {e}")
 
     @staticmethod
     def _attach_owner_loop(tools: List[Any]) -> None:
